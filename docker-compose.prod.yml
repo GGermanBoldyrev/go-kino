@@ -1,0 +1,53 @@
+services:
+  app:
+    container_name: ${APP_NAME:-kinodom}-backend-prod
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: prod
+      args:
+        GO_VERSION: ${GO_VERSION:?GO_VERSION is required (versions.env)}
+        ALPINE_VERSION: ${ALPINE_VERSION:?ALPINE_VERSION is required (versions.env)}
+    # Loopback by default: expose to the world only through a TLS-terminating
+    # reverse proxy; override APP_BIND_HOST if the proxy needs it.
+    ports:
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT_EXTERNAL:-8080}:8080"
+    environment:
+      APP_ENV: prod
+      MAILER_HOST: ${PROD_MAILER_HOST:?PROD_MAILER_HOST is required}
+      MAILER_PORT: ${PROD_MAILER_PORT:?PROD_MAILER_PORT is required}
+      MAILER_FROM: ${PROD_MAILER_FROM:-noreply@kinodom.local}
+      MAILER_USER: ${PROD_MAILER_USER:-}
+      MAILER_PASSWORD: ${PROD_MAILER_PASSWORD:-}
+      MAILER_TIMEOUT: ${PROD_MAILER_TIMEOUT:-15s}
+    # The binary never writes to disk; /tmp stays writable for os.TempDir()
+    read_only: true
+    tmpfs:
+      - /tmp
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+  postgres:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  redis:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Standby (see docker-compose.yml):
+  # elasticsearch:
+  #   logging:
+  #     driver: "json-file"
+  #     options:
+  #       max-size: "10m"
+  #       max-file: "3"

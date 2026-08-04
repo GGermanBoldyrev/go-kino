@@ -1,0 +1,47 @@
+root = "."
+testdata_dir = "testdata"
+tmp_dir = "tmp"
+
+[build]
+    # Package path, not main.go — the file form breaks on a second file in
+    # package main (same fix as in the Dockerfile builder stage).
+    cmd = "go build -o ./tmp/main ./cmd/kinodom"
+    bin = "tmp/main"
+    full_bin = "APP_ENV=dev ./tmp/main"
+
+    include_dir = ["cmd", "config", "internal", "pkg"]
+    # With include_dir set the repo root is NOT watched (verified empirically):
+    # Taskfile/compose/go.mod/.env edits don't trigger a rebuild — fine, the
+    # next .go save picks them up (or `task restart` after `task install`).
+    exclude_dir = ["tmp", "vendor", "testdata", "migrations"]
+
+    include_ext = ["go", "yaml", "yml", "toml", "env"]
+    exclude_regex = ["_test\\.go$"]
+
+    # Skip the cycle when a save produced no byte-level diff
+    exclude_unchanged = true
+
+    # delay/rerun_delay are bare-int MILLISECONDS; kill_delay is a duration
+    delay = 300
+
+    stop_on_error = true
+    send_interrupt = true
+    # Shorter than SERVER_GRACEFUL_SHUTDOWN (5s) on purpose: fast reload wins
+    # in dev; test graceful shutdown via `task down` (SIGTERM), not air.
+    kill_delay = "500ms"
+
+[log]
+    time = true
+    main_only = false
+
+[color]
+    main = "magenta"
+    watcher = "cyan"
+    build = "yellow"
+    runner = "green"
+
+[screen]
+    clear_on_rebuild = true
+
+[misc]
+    clean_on_exit = true

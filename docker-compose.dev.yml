@@ -1,0 +1,73 @@
+volumes:
+  go_dependency_cache:
+    name: ${APP_NAME:-kinodom}-go-mod-cache
+  go_compiler_cache:
+    name: ${APP_NAME:-kinodom}-go-build-cache
+
+services:
+  app:
+    # Tag distinct from the prod image — otherwise dev and prod builds
+    # silently overwrite each other's :latest.
+    image: ${APP_NAME:-kinodom}-backend-dev:latest
+    container_name: ${APP_NAME:-kinodom}-backend-dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+      args:
+        # Host UID/GID so files created in the bind-mount are host-owned
+        APP_UID: ${HOST_UID:-1000}
+        APP_GID: ${HOST_GID:-1000}
+        GO_VERSION: ${GO_VERSION:?GO_VERSION is required (versions.env)}
+        ALPINE_VERSION: ${ALPINE_VERSION:?ALPINE_VERSION is required (versions.env)}
+        AIR_VERSION: ${AIR_VERSION:?AIR_VERSION is required (versions.env)}
+        GOOSE_VERSION: ${GOOSE_VERSION:?GOOSE_VERSION is required (versions.env)}
+        SWAG_VERSION: ${SWAG_VERSION:?SWAG_VERSION is required (versions.env)}
+    ports:
+      - "127.0.0.1:${APP_PORT_EXTERNAL:-8080}:8080"
+    volumes:
+      - .:/app
+      - go_dependency_cache:/go/pkg/mod
+      # must match ENV GOCACHE in the Dockerfile dev-tools stage
+      - go_compiler_cache:/home/appuser/.cache/go-build
+    environment:
+      APP_ENV: dev
+      MAILER_HOST: mailpit
+      MAILER_PORT: 1025
+      # lets `task migrate-*` run the goose CLI inside the app container
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=${POSTGRES_SSL_MODE:-disable}"
+    restart: on-failure
+
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT_EXTERNAL:-5432}:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_PORT_EXTERNAL:-6379}:6379"
+
+  # Standby (see docker-compose.yml):
+  # elasticsearch:
+  #   environment:
+  #     # dev only: no cert/password friction; still loopback-only
+  #     xpack.security.enabled: "false"
+  #   ports:
+  #     - "127.0.0.1:${ELASTICSEARCH_PORT_EXTERNAL:-9200}:9200"
+
+  mailpit:
+    image: axllent/mailpit:${MAILPIT_VERSION:?MAILPIT_VERSION is required (versions.env)}
+    container_name: ${APP_NAME:-kinodom}-mailpit
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      TZ: ${TZ:-UTC}
+      MP_MAX_MESSAGES: 200
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+    networks:
+      - backend-tier
+    restart: unless-stopped

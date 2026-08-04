@@ -1,0 +1,39 @@
+# Whitelist model: deny everything, then allow the exact build inputs —
+# secrets physically cannot enter the build context.
+**
+
+# Go manifests (dependency download layer)
+!go.mod
+!go.sum
+
+# Air config is required inside the dev image (CMD ["air", "-c", ".air.toml"])
+!.air.toml
+
+# Application source
+!cmd/
+!config/
+!internal/
+!pkg/
+!migrations/
+
+# Carve-outs inside the allowed dirs: tests (not needed for builds, avoid
+# cache invalidation), secrets (defense in depth), artifacts, IDE/OS junk.
+**/*_test.go
+**/testdata/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/secrets.json
+**/tmp/
+**/*.log
+**/*.cache
+**/*.out
+**/*.prof
+**/*.exe
+**/*.o
+**/.DS_Store
+**/.idea/
+**/.vscode/
+**/*.swp
+**/*~

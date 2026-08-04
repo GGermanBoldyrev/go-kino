@@ -1,0 +1,230 @@
+networks:
+  backend-tier:
+    driver: bridge
+    name: ${APP_NAME:-kinodom}-isolated-network
+
+volumes:
+  postgres_storage:
+    name: ${APP_NAME:-kinodom}-postgres-storage
+  redis_storage:
+    name: ${APP_NAME:-kinodom}-redis-storage
+  # Standby — uncomment together with the elasticsearch service below:
+  # elasticsearch_storage:
+  #   name: ${APP_NAME:-kinodom}-elasticsearch-storage
+
+services:
+  app:
+    image: ${APP_NAME:-kinodom}-backend:latest
+    networks:
+      - backend-tier
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL # static Go binary needs zero Linux capabilities
+    # Every app variable MUST be forwarded here: dev reads .env directly
+    # (bind-mount + cleanenv), prod only sees what compose passes below —
+    # a variable missing here works in dev and is silently ignored in prod.
+    environment:
+      TZ: ${TZ:-UTC}
+      APP_NAME: ${APP_NAME:-kinodom}
+      APP_ENV: ${APP_ENV:-prod}
+      APP_INIT_TIMEOUT: ${APP_INIT_TIMEOUT:-15s}
+      APP_CODE_CLEANUP_INTERVAL: ${APP_CODE_CLEANUP_INTERVAL:-10m}
+      APP_CODE_TTL: ${APP_CODE_TTL:-15m}
+      APP_CODE_RESEND_COOLDOWN: ${APP_CODE_RESEND_COOLDOWN:-60s}
+      OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-10s}
+      OUTBOX_RETRY_INTERVAL: ${OUTBOX_RETRY_INTERVAL:-1m}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-10}
+      APP_PORT_INTERNAL: 8080
+
+      # Postgres (names must match the env schema in config/config.go)
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_SSL_MODE: ${POSTGRES_SSL_MODE:-disable}
+      POSTGRES_CONNECT_TIMEOUT: ${POSTGRES_CONNECT_TIMEOUT:-10s}
+      POSTGRES_MAX_CONNS: ${POSTGRES_MAX_CONNS:-10}
+      POSTGRES_MIN_CONNS: ${POSTGRES_MIN_CONNS:-2}
+
+      # Redis (pkg/cache/redis) — backs the auth rate limiter
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      REDIS_DB: ${REDIS_DB:-0}
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-20}
+      RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-1m}
+
+      # Standby — Elasticsearch (pkg/search/elasticsearch):
+      # ELASTICSEARCH_HOST: elasticsearch
+      # ELASTICSEARCH_PORT: 9200
+      # ELASTICSEARCH_SCHEME: ${ELASTICSEARCH_SCHEME:-http}
+      # ELASTICSEARCH_USERNAME: elastic
+      # ELASTICSEARCH_PASSWORD: ${ELASTIC_PASSWORD:?ELASTIC_PASSWORD is required}
+
+      # Auth. Access = short-lived JWT (secret env-required in config/ — fail fast);
+      # refresh = opaque, rotated, stored server-side (refresh_sessions).
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      AUTH_REFRESH_TTL: ${AUTH_REFRESH_TTL:-720h}
+      AUTH_REFRESH_REUSE_LEEWAY: ${AUTH_REFRESH_REUSE_LEEWAY:-10s}
+      AUTH_SESSION_CLEANUP_INTERVAL: ${AUTH_SESSION_CLEANUP_INTERVAL:-10m}
+
+      # HTTP server
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+      CORS_MAX_AGE: ${CORS_MAX_AGE:-5m}
+      SERVER_READ_TIMEOUT: ${SERVER_READ_TIMEOUT:-10s}
+      SERVER_WRITE_TIMEOUT: ${SERVER_WRITE_TIMEOUT:-10s}
+      SERVER_IDLE_TIMEOUT: ${SERVER_IDLE_TIMEOUT:-60s}
+      SERVER_GRACEFUL_SHUTDOWN: ${SERVER_GRACEFUL_SHUTDOWN:-5s}
+      SERVER_MAX_REQUEST_BYTES: ${SERVER_MAX_REQUEST_BYTES:-1048576} # 1 MiB
+      # Trust X-Forwarded-For for the client IP — ONLY behind a reverse proxy
+      # that sets it (prod). Off in dev, where the header is client-spoofable.
+      SERVER_TRUST_PROXY: ${SERVER_TRUST_PROXY:-false}
+
+      # Swagger / API docs — NEVER served in prod (the app force-disables it there
+      # regardless of the flag); on a stand set SWAGGER_PATH to a secret value
+      # and the Basic-auth pair.
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+      SWAGGER_PATH: ${SWAGGER_PATH:-/docs}
+      SWAGGER_BASIC_AUTH_USER: ${SWAGGER_BASIC_AUTH_USER:-}
+      SWAGGER_BASIC_AUTH_PASSWORD: ${SWAGGER_BASIC_AUTH_PASSWORD:-}
+    stop_grace_period: 15s
+    stop_signal: SIGTERM
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # Standby — elasticsearch gates on service_started ON PURPOSE (the app
+      # treats a failed ES connection as non-fatal; gating on its healthcheck
+      # would let a stuck ES block the app from starting at the container level).
+      # elasticsearch:
+      #   condition: service_started
+    restart: unless-stopped
+
+  # Migrations run MANUALLY (`task migrate-up[-prod]`), never on `up` — keeps
+  # control over when a locking migration hits the DB. `profiles:` excludes it
+  # from plain `up`; explicit `run --rm migrator` works regardless.
+  migrator:
+    image: ${APP_NAME:-kinodom}-migrator:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+      args:
+        # Pinned in versions.env, reaches compose via --env-file (Taskfile)
+        GO_VERSION: ${GO_VERSION:?GO_VERSION is required (versions.env)}
+        ALPINE_VERSION: ${ALPINE_VERSION:?ALPINE_VERSION is required (versions.env)}
+        GOOSE_VERSION: ${GOOSE_VERSION:?GOOSE_VERSION is required (versions.env)}
+    profiles: ["migrate"]
+    # No bind-mount on purpose: migrations are baked into the image; a mount
+    # would silently shadow them (a deploy host may have no checkout at all).
+    environment:
+      TZ: ${TZ:-UTC}
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=${POSTGRES_SSL_MODE:-disable}"
+    networks:
+      - backend-tier
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: [ "-dir", "/migrations", "up" ]
+
+  # Full tag (variant included) pinned in versions.env. Alpine for now; the
+  # ICU init args below work there too (alpine supports ICU since PG 15).
+  postgres:
+    image: postgres:${POSTGRES_VERSION:?POSTGRES_VERSION is required (versions.env)}
+    container_name: ${APP_NAME:-kinodom}-postgres
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-UTC}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      # Applied on FIRST init of an empty volume only — changing it requires
+      # `task down-volumes`. ICU ru-RU = correct Russian default collation;
+      # data checksums are on by default since PG 18.
+      POSTGRES_INITDB_ARGS: "--locale-provider=icu --icu-locale=ru-RU"
+    volumes:
+      # PG 18+ images keep data in /var/lib/postgresql/18/docker — mount the
+      # parent, NOT the pre-18 /var/lib/postgresql/data.
+      - postgres_storage:/var/lib/postgresql
+    networks:
+      - backend-tier
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 4s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  redis:
+    image: redis:${REDIS_VERSION:?REDIS_VERSION is required (versions.env)}
+    container_name: ${APP_NAME:-kinodom}-redis
+    # AOF so rate-limit counters survive restarts; no maxmemory cap until real
+    # usage data (then: --maxmemory + volatile-lru, TTL'd keys).
+    command: >
+      redis-server
+      --appendonly yes
+      --requirepass "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+    # env (not only command:) so the healthcheck can read the password via
+    # REDISCLI_AUTH instead of exposing it in the process arg list.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redis_storage:/data
+    networks:
+      - backend-tier
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping"]
+      interval: 4s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # STANDBY: Elasticsearch is provisioned but not wired to any feature — commented
+  # out to save resources.
+  # ---------------------------------------------------------------------------
+  # elasticsearch:
+  #   image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTICSEARCH_VERSION:?ELASTICSEARCH_VERSION is required (versions.env)}
+  #   container_name: ${APP_NAME:-kinodom}-elasticsearch
+  #   environment:
+  #     discovery.type: single-node
+  #     xpack.security.enabled: "true"
+  #     ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?ELASTIC_PASSWORD is required}
+  #     # heap: ES auto-sizing until there is a real feature behind it
+  #   ulimits:
+  #     nofile:
+  #       soft: 65535
+  #       hard: 65535
+  #     memlock:
+  #       soft: -1
+  #       hard: -1
+  #   volumes:
+  #     - elasticsearch_storage:/usr/share/elasticsearch/data
+  #   networks:
+  #     - backend-tier
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   healthcheck:
+  #     # works with security on AND off (ES then ignores -u)
+  #     test:
+  #       - CMD-SHELL
+  #       - curl -sf -u "elastic:${ELASTIC_PASSWORD}" http://localhost:9200/_cluster/health || exit 1
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 10
+  #     start_period: 60s
+  #   restart: unless-stopped

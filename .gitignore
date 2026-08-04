@@ -1,0 +1,67 @@
+# ── Build artifacts ──────────────────────────────────────────────────────────
+bin/
+out/
+dist/
+/tmp/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.o
+
+# ── Go workspaces / vendor (user-specific, never committed) ──────────────────
+go.work
+go.work.sum
+vendor/
+
+# ── Secrets & env (CRITICAL) — .env.example is the committed template ────────
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+secrets.json
+!.env.example
+
+# ── Logs, caches, temp ───────────────────────────────────────────────────────
+*.log
+*.cache
+*.tmp
+*.temp
+.task/
+
+# ── Tests & coverage (testdata/ is committed on purpose) ─────────────────────
+*.test
+*.out
+*.prof
+*.coverprofile
+coverage.out
+coverage.html
+coverage.txt
+coverage/
+
+# ── IDEs / editors (.editorconfig is committed on purpose) ───────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# ── OS junk ──────────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini

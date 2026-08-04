@@ -1,0 +1,276 @@
+# =============================================================================
+# golangci-lint v2 (image pin — in Taskfile: LINT_IMAGE).
+# =============================================================================
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+  relative-path-mode: gomod
+  go: "1.26" # language version for analysis; patch version not needed here
+
+linters:
+  default: none
+  enable:
+    # ── Correctness / bugs ──────────────────────────────────────────────────
+    - errcheck # unhandled errors
+    - govet # standard vet (enable-all below)
+    - staticcheck # SA/S/ST/QF — the full set
+    - unused # dead code
+    - ineffassign # ineffectual assignments
+    - wastedassign # useless assignments
+    - errorlint # errors.Is/As instead of ==/type assertion
+    - errname # sentinel errors start with Err
+    - nilerr # return nil while err != nil
+    - nilnesserr # err != nil but a different nil-err is returned
+    - nilnil # simultaneous return of nil, nil
+    - durationcheck # duration multiplied by duration
+    - makezero # make([]T, n) + append
+    - reassign # reassigning variables from other packages
+    - predeclared # shadowing built-in identifiers
+    - unconvert # unnecessary type conversions
+    - unparam # unused function parameters
+    - asasalint # []any passed to variadic functions
+    - bidichk # dangerous unicode sequences
+    - copyloopvar # outdated loop variable copies (Go 1.22+)
+    - intrange # for range n instead of a counter (Go 1.22+)
+    - forcetypeassert # type assertion without ok
+    - fatcontext # context accumulation in a loop
+    - errchkjson # types that break json.Marshal
+    - musttag # struct tags on marshal/unmarshal
+    - exhaustive # switch completeness over enums (strict: default doesn't count)
+    - gochecksumtype # sum-type exhaustiveness (free right now, no such pattern yet)
+    - gocheckcompilerdirectives # validity of //go: directives
+    - iotamixing # mixing iota with regular const declarations
+
+    # ── Security ─────────────────────────────────────────────────────────
+    - gosec # vulnerabilities (G-series)
+    - noctx # HTTP/SQL without context
+    - nosprintfhostport # Sprintf for host:port
+
+    # ── Our stack: zerolog / pgx / chi / SQL ─────────────────────────────────
+    - zerologlint # misuse of zerolog (forgotten Msg/Send)
+    - loggercheck # key-value pairs in loggers
+    - bodyclose # unclosed HTTP response bodies
+    - rowserrcheck # unchecked rows.Err()
+    - sqlclosecheck # unclosed Rows/Stmt
+    - unqueryvet # SELECT * in SQL
+
+    # ── Complexity / maintainability ─────────────────────────────────────────
+    - gocognit # cognitive complexity (lower threshold)
+    - nestif # deeply nested if
+    - dupl # duplicated code
+    - goconst # repeated strings → constants
+    - interfacebloat # bloated interfaces
+
+    # ── Style / discipline ───────────────────────────────────────────────────
+    - revive # fast meta-linter (settings below)
+    - gocritic # diagnostic + style + performance
+    - misspell # English typos
+    - whitespace # unnecessary blank lines
+    - godot # declaration comments end with a period
+    - dupword # repeated words in comments
+    - asciicheck # non-ASCII in identifiers
+    - canonicalheader # canonical HTTP headers
+    - containedctx # context.Context in struct fields
+    - gochecknoinits # ban init()
+    - embeddedstructfieldcheck # embedded fields at the start of a struct
+    - iface # interface misuse
+    - inamedparam # named parameters in interfaces
+    - recvcheck # consistent receiver types
+    - goprintffuncname # ...f functions named like printf
+    - gomoddirectives # ban replace/retract in go.mod
+    - nakedret # backstop for a targeted nolint:nonamedreturns
+    - nonamedreturns # ban named return values entirely
+    - nolintlint # nolint only with a reason and a linter name
+    - forbidigo # ban fmt.Print* in production code
+    - depguard # ban legacy packages
+
+    # ── Modern Go / performance ─────────────────────────────────────────
+    - modernize # modern Go idioms (slices, min/max, range int)
+    - exptostd # x/exp → stdlib
+    - mirror # incorrect bytes/strings pairs
+    - usestdlibvars # http.MethodGet instead of "GET" etc.
+    - perfsprint # faster alternatives to fmt.Sprintf
+
+    # ── Tests (free right now, will kick in once tests exist) ────────────
+    - thelper # t.Helper() in helpers
+    - tparallel # correct t.Parallel()
+    - usetesting # t.Setenv/t.TempDir instead of os.*
+    - testifylint # correct testify usage (if it shows up)
+    - testableexamples # Example functions must be testable
+    - spancheck # OpenTelemetry spans (free, kicks in once otel shows up)
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # memory optimization at the cost of readability — not for us
+
+    staticcheck:
+      checks:
+        - all
+        - -ST1000 # package comments not required (not a library)
+        - -ST1003 # naming already covered by revive var-naming — avoid duplicate reports
+        - -QF1008 # explicit selector through an embedded field — a deliberate readability choice
+
+    modernize:
+      disable:
+        - rangeint # duplicates intrange (which is more configurable) — one reporter per loop
+
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+      disabled-checks:
+        - hugeParam # flags passing config structs by value
+        - rangeValCopy # same idea, threshold is debatable
+
+    revive:
+      # Without this option the rules list REPLACES the default rule set —
+      # and revive with just two disabled rules wouldn't do anything at all.
+      enable-default-rules: true
+      rules:
+        - name: exported
+          disabled: true # internal backend, not a public library
+        - name: package-comments
+          disabled: true
+
+    exhaustive:
+      # Strict: default does NOT close a switch over an enum — every value
+      # must be explicit; use targeted nolint:exhaustive with a reason instead.
+      default-signifies-exhaustive: false
+
+    gocognit:
+      min-complexity: 20
+
+    nestif:
+      min-complexity: 5
+
+    dupl:
+      threshold: 150
+
+    goconst:
+      find-duplicates: true # duplicates of already-existing constants
+      eval-const-expressions: true # evaluate const expressions
+      # Three independent thresholds control the noise from numbers:
+      #   min/max      — the range of candidate VALUES (default 3..3 = a dead
+      #                  option, only catches the number 3). Widened here explicitly.
+      #   min-len      — minimum literal LENGTH in characters (default 3, not
+      #                  changed). Because of it, 2-digit numbers (2, 42, 99)
+      #                  are invisible regardless of min/max — it's a filter
+      #                  on text length, not on the number's magnitude.
+      #   min-occurrences — how many repeats are needed to trigger
+      #                  (default 3, not changed — kept here for visibility).
+      numbers: true
+      min: 2
+      max: 100000
+      min-occurrences: 3
+
+    nakedret:
+      max-func-lines: 0 # naked return banned entirely
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+    godot:
+      # swaggo/OpenAPI annotation lines (@Summary, @Router, ...) are a machine
+      # contract, not prose, and do not end in a period — exclude them so godot
+      # checks the real doc sentence above.
+      exclude:
+        - '^\s*@'
+
+    misspell:
+      locale: US
+
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^(fmt\.Print(f|ln)?|print|println)$
+          msg: use zerolog (pkg/logger) instead of stdout
+
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: github.com/pkg/errors
+              desc: use stdlib errors + fmt.Errorf("%w") instead
+            - pkg: io/ioutil
+              desc: deprecated since Go 1.16 — use io/os
+            - pkg: math/rand$
+              desc: use math/rand/v2 (or crypto/rand for secrets)
+            - pkg: golang.org/x/exp/slices
+              desc: stdlib slices (Go 1.21+)
+            - pkg: golang.org/x/exp/maps
+              desc: stdlib maps (Go 1.21+)
+        # Architecture guard: internal/domain is the pure kernel (no ports, no
+        # infra), so it must not import any other internal package. As sibling
+        # contexts appear, add "context must not import a sibling context" and
+        # "transport must not import a context" rules here on the same pattern.
+        domain:
+          files:
+            - "**/internal/domain/*.go"
+            - "!$test" # black-box domain_test files legitimately import internal/domain
+          deny:
+            - pkg: github.com/GGermanBoldyrev/go-kino/internal
+              desc: internal/domain is the pure kernel — it must not import other internal packages
+
+  exclusions:
+    generated: lax
+    warn-unused: true
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+      - migrations$
+    rules:
+      # Tests may have duplication, complexity, string literals, "weak" rand,
+      # and debug fmt.Println
+      - path: _test\.go
+        linters:
+          - dupl
+          - gocognit
+          - goconst
+          - gosec
+          - noctx
+          - forbidigo
+
+formatters:
+  enable:
+    - gofumpt
+    - gci
+    - golines
+
+  settings:
+    gofumpt:
+      extra-rules: true
+    gci:
+      custom-order: true
+      sections:
+        - standard
+        - default
+        - localmodule # our module's imports — a separate group after external ones
+        - blank
+        - dot
+    golines:
+      max-len: 120
+
+  exclusions:
+    generated: strict
+    warn-unused: true
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+      - migrations$
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  uniq-by-line: false

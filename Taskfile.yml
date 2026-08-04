@@ -1,0 +1,321 @@
+# =============================================================================
+# Taskfile — manages the Docker environment for a Go project.
+#
+# Requirements: task >= 3.40, docker compose >= 2.20, .env in repo root (see .env.example).
+# =============================================================================
+version: "3"
+
+# .env — local values (gitignored); versions.env — pinned infra versions
+# (committed, single source of truth). First file wins on conflicts (none:
+# the key sets are disjoint by convention).
+dotenv: [".env", "versions.env"]
+
+vars:
+  # ── Project parameters ──────────
+  PROJECT: '{{.APP_NAME | default "app"}}' # project name (caches, image tags), from .env
+  APP_DIR: /app # code mount; = WORKDIR (Dockerfile) and bind-mount (compose.dev)
+  SVC_APP: app # app compose service name (services: key)
+  SVC_DB: postgres # db compose service name
+  MIGRATIONS_DIR: ./migrations # goose migrations (also baked into the migrator image)
+  GENERATE_PKGS: '{{.PKGS | default "./internal/domain/..."}}' # go generate target
+
+  # ── Tooling ────────────────────────────────────────────────────────────
+  LINT_IMAGE: "golangci/golangci-lint:v{{.GOLANGCI_LINT_VERSION}}-alpine" # version from versions.env
+  LINT_CACHE: "{{.HOME}}/.cache/{{.PROJECT}}-lint"
+
+  # ── Derived commands ──────────────────────────
+  # Explicit --env-file list: passing any --env-file disables compose's
+  # implicit .env loading, so BOTH files must be listed. versions.env feeds
+  # image tags and build args (single source of truth for versions).
+  COMPOSE_BASE: docker compose --env-file .env --env-file versions.env -f docker-compose.yml
+  COMPOSE_DEV: "{{.COMPOSE_BASE}} -f docker-compose.dev.yml"
+  COMPOSE_PROD: "{{.COMPOSE_BASE}} -f docker-compose.prod.yml"
+  APP: "{{.COMPOSE_DEV}} exec {{.SVC_APP}}"
+  GOOSE: "goose -dir {{.MIGRATIONS_DIR}}"
+
+  # ── System ──────────────────────────────────────────────────────────────
+  # Host UID/GID, also exported below (env:) so `docker compose`'s own
+  # ${HOST_UID:-1000} interpolation (build.args in docker-compose.dev.yml)
+  # sees them — vars: alone are template-only and invisible to compose.
+  HOST_UID:
+    sh: id -u
+  HOST_GID:
+    sh: id -g
+
+env:
+  HOST_UID: "{{.HOST_UID}}"
+  HOST_GID: "{{.HOST_GID}}"
+
+tasks:
+  default:
+    desc: Show the list of all commands
+    silent: true
+    cmds:
+      - task --list
+
+  # ── Environment ──────────────────────────────────────────────────────────────
+
+  up:
+    desc: Bring up the dev environment (waits for services to become healthy)
+    aliases: [u]
+    # Anchors &docker-check / &env-check are reused below (up-prod, build-prod, _lint)
+    preconditions:
+      - &docker-check
+        sh: docker info >/dev/null 2>&1
+        msg: Docker daemon unreachable — start Docker (Docker Desktop / colima / systemctl start docker)
+      - &env-check
+        sh: test -f .env
+        msg: No .env found — copy the template (cp .env.example .env)
+      - &versions-check
+        sh: test -f versions.env
+        msg: No versions.env found — it is committed to the repo, restore it (git checkout versions.env)
+    cmds:
+      - "{{.COMPOSE_DEV}} up --build -d --wait"
+      - cmd: echo "Environment is up. Logs -> 'task logs'"
+        silent: true
+
+  down:
+    desc: Stop the dev environment (volumes are preserved)
+    aliases: [d]
+    cmds:
+      - "{{.COMPOSE_DEV}} down"
+
+  down-volumes:
+    desc: Stop the dev environment AND remove volumes (DB data will be lost)
+    prompt: Remove all volumes along with DB data?
+    cmds:
+      - "{{.COMPOSE_DEV}} down -v"
+
+  restart:
+    desc: Restart only the app container
+    aliases: [r]
+    cmds:
+      - "{{.COMPOSE_DEV}} restart {{.SVC_APP}}"
+
+  ps:
+    desc: Status of environment containers
+    cmds:
+      - "{{.COMPOSE_DEV}} ps"
+
+  logs:
+    desc: "Tail logs in real time (all services; single one: task logs -- app)"
+    aliases: [l]
+    cmds:
+      - "{{.COMPOSE_DEV}} logs -f {{.CLI_ARGS}}"
+
+  sh:
+    desc: Open a shell in the running app container
+    interactive: true
+    cmds:
+      - "{{.APP}} sh"
+
+  psql:
+    desc: Open a psql console in the PostgreSQL container
+    interactive: true
+    cmds:
+      - '{{.COMPOSE_DEV}} exec {{.SVC_DB}} psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+
+  health:
+    desc: Quick smoke-check of the running app
+    silent: true
+    cmds:
+      - |
+        curl -sf "http://localhost:${APP_PORT_EXTERNAL:-8080}/health" && echo " <- OK" || { echo "FAIL - app is not responding"; exit 1; }
+
+  # ── Production ─────────────────────────────────────────────────────────────
+
+  up-prod:
+    desc: Build and bring up the prod environment
+    preconditions:
+      - *docker-check
+      - *env-check
+      - *versions-check
+    cmds:
+      - "{{.COMPOSE_PROD}} up --build -d --wait"
+
+  down-prod:
+    desc: Stop the prod environment
+    cmds:
+      - "{{.COMPOSE_PROD}} down"
+
+  build-prod:
+    desc: Build the prod image (build check without starting the environment)
+    preconditions:
+      - *docker-check
+      - *versions-check
+    cmds:
+      # Raw `docker build` bypasses compose --env-file, so version build args
+      # are passed explicitly from versions.env (loaded via dotenv).
+      - >
+        docker build --target prod
+        --build-arg GO_VERSION={{.GO_VERSION}}
+        --build-arg ALPINE_VERSION={{.ALPINE_VERSION}}
+        -t "{{.PROJECT}}-backend:latest" .
+
+  # ── Dependencies ────────────────────────────────────────────────────────────
+
+  _fix-perms:
+    # Safety net only: the dev container runs as the host UID/GID since the
+    # non-root migration, so files it creates in the bind-mount are already
+    # host-owned and this is a no-op. Kept in case a future tool still writes
+    # as root. P — specific paths (fast, targeted); without P it fixes all of /app.
+    internal: true
+    cmds:
+      - "{{.APP}} chown -R {{.HOST_UID}}:{{.HOST_GID}} {{.P | default .APP_DIR}}"
+
+  tidy:
+    desc: Tidy up go.mod/go.sum (inside the container)
+    cmds:
+      - "{{.APP}} go mod tidy"
+      - task: _fix-perms
+        vars: { P: "go.mod go.sum" }
+
+  install:
+    desc: Add a dependency (task install PKG=github.com/pkg/errors)
+    requires:
+      vars: [PKG]
+    cmds:
+      - "{{.APP}} go get {{.PKG}}"
+      - task: tidy
+
+  # ── Linter ─────────────────────────────────────────────────────────────────
+
+  _lint:
+    internal: true
+    preconditions:
+      - *docker-check
+      - *versions-check
+    cmds:
+      - mkdir -p {{.LINT_CACHE}}/go-build {{.LINT_CACHE}}/mod {{.LINT_CACHE}}/golangci-lint
+      - |
+        docker run --rm -t \
+          -v "{{.ROOT_DIR}}:{{.APP_DIR}}" -w "{{.APP_DIR}}" \
+          --user "{{.HOST_UID}}:{{.HOST_GID}}" \
+          -v {{.LINT_CACHE}}/go-build:/.cache/go-build \
+          -v {{.LINT_CACHE}}/mod:/.cache/mod \
+          -v {{.LINT_CACHE}}/golangci-lint:/.cache/golangci-lint \
+          -e GOCACHE=/.cache/go-build \
+          -e GOMODCACHE=/.cache/mod \
+          -e GOLANGCI_LINT_CACHE=/.cache/golangci-lint \
+          {{.LINT_IMAGE}} golangci-lint run {{.ARGS}} -v
+
+  lint:
+    desc: Lint the code (skipped via checksum if nothing changed; force — task lint --force)
+    sources:
+      - "**/*.go"
+      - .golangci.yml
+      - go.mod
+      - go.sum
+      - versions.env # linter version bump must invalidate the checksum skip
+    cmds:
+      - task: _lint
+
+  lint-fix:
+    desc: Auto-fix formatting, imports, and minor issues
+    cmds:
+      - task: _lint
+        vars: { ARGS: "--fix" }
+
+  # ── Tests ──────────────────────────────────────────────────────────────────
+
+  test:
+    desc: "Run tests in the container (narrow scope: task test -- ./internal/...)"
+    cmds:
+      - '{{.APP}} go test -v -race -count=1 {{.CLI_ARGS | default "./..."}}'
+
+  test-cover:
+    desc: Run tests and generate an HTML coverage report
+    cmds:
+      - "{{.APP}} go test -race -count=1 -coverprofile=coverage.out ./..."
+      - "{{.APP}} go tool cover -html=coverage.out -o coverage.html"
+      - task: _fix-perms
+        vars: { P: "coverage.out coverage.html" }
+      - cmd: open coverage.html
+        platforms: [darwin]
+      - cmd: xdg-open coverage.html 2>/dev/null || true
+        platforms: [linux]
+
+  check:
+    desc: Full pre-commit check (lint + test)
+    aliases: [ci]
+    cmds:
+      - task: lint
+      - task: test
+
+  # ── Migrations ───────────────────────────────────────────────────────────────
+
+  migrate-create:
+    desc: Create a new SQL migration (task migrate-create NAME=add_users_table)
+    requires:
+      vars: [NAME]
+    cmds:
+      - "{{.APP}} {{.GOOSE}} create {{.NAME}} sql"
+      - task: _fix-perms
+        vars: { P: "{{.MIGRATIONS_DIR}}" }
+
+  migrate-up:
+    desc: Apply migrations manually via the app container
+    cmds:
+      - "{{.APP}} {{.GOOSE}} up"
+
+  migrate-down:
+    desc: Roll back the last migration (data in affected tables will be lost)
+    prompt: Roll back the last migration?
+    cmds:
+      - "{{.APP}} {{.GOOSE}} down"
+
+  migrate-status:
+    desc: Check migration status against the DB
+    cmds:
+      - "{{.APP}} {{.GOOSE}} status"
+
+  migrate-reset:
+    desc: Roll back ALL existing migrations
+    prompt: Are you sure you want to fully wipe the DB (reset all migrations)?
+    cmds:
+      - "{{.APP}} {{.GOOSE}} reset"
+
+  # Prod: the prod app image ships no goose (see Dockerfile), so migrations
+  # go through the standalone `migrator` service instead of `exec app`.
+  # Not run automatically on deploy — invoke explicitly (or from CI/CD) after
+  # bringing up postgres/redis/elasticsearch and before bringing up app.
+  migrate-up-prod:
+    desc: Apply migrations against the PROD database
+    cmds:
+      - "{{.COMPOSE_PROD}} run --rm migrator up"
+
+  migrate-down-prod:
+    desc: Roll back the last migration against the PROD database
+    prompt: Roll back the last migration in PRODUCTION?
+    cmds:
+      - "{{.COMPOSE_PROD}} run --rm migrator down"
+
+  migrate-status-prod:
+    desc: Check migration status against the PROD database
+    cmds:
+      - "{{.COMPOSE_PROD}} run --rm migrator status"
+
+  # ── Code generation ──────────────────────────────────────────────────────────
+
+  generate:
+    desc: Run go generate (mocks, etc.)
+    aliases: [mock-gen]
+    cmds:
+      - "{{.APP}} go generate {{.GENERATE_PKGS}}"
+      - task: _fix-perms
+
+  docs:
+    desc: Regenerate the OpenAPI (Swagger 2.0) spec from handler annotations. Commit the result together with the handler change.
+    cmds:
+      # Swagger 2.0 (swag v2 default): the bundled Swagger UI 5.2.0 renders 2.0
+      # and 3.0 but NOT 3.1 (--v3.1). 2.0 is enough for this JSON REST API.
+      - "{{.APP}} swag init -g internal/apidocs/apidocs.go -d ./ -o internal/apidocs/spec --ot json --parseInternal"
+      - task: _fix-perms
+        vars: { P: "internal/apidocs/spec" }
+
+  # ── Misc ─────────────────────────────────────────────────────────────────
+
+  clean:
+    desc: Remove build artifacts, reports, and the lint cache (next lint run will be cold, ~1 min)
+    cmds:
+      - rm -rf bin/ tmp/ coverage.out coverage.html .task/ {{.LINT_CACHE}}

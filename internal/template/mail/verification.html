@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;">
+<h2 style="color:#1a1a1a;">Подтверждение аккаунта</h2>
+<p>Ваш код верификации:</p>
+<div style="font-size:36px;font-weight:bold;letter-spacing:8px;color:#4f46e5;background:#f5f3ff;border-radius:8px;padding:16px 24px;display:inline-block;margin:12px 0;">
+    {{.Code}}
+</div>
+<p style="color:#6b7280;font-size:14px;">
+    Код действителен {{.Minutes}} мин.<br>
+    Если вы не регистрировались — просто проигнорируйте это письмо.
+</p>
+</body>
+</html>
